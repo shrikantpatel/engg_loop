@@ -1,6 +1,6 @@
 def word_count(text: str) -> int:
     """Count the words in a piece of text."""
-    return len(text.split(" "))  # BUG (planted): breaks on extra spaces/newlines
+    return len(text.split())
 
 
 def truncate(text: str, max_len: int) -> str:
