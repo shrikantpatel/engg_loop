@@ -20,7 +20,7 @@ status: todo
 |---|---|
 | `todo` | Not started. `dispatch.py run` may start it. |
 | `in-progress` | Optional, set by hand. `dispatch.py run` does not write it. It refuses a story marked `in-progress`, so set it back to `todo` to re-run. |
-| `blocked` | The agent stopped and reported a question in its pane. Set it by hand, answer the question, then re-run. |
+| `blocked` | The agent stopped and reported a question in its pane. Set it by hand, answer in the pane or edit the story, then re-run. |
 | `done` | Finished. `dispatch.py run` refuses it. |
 
 The story file's `status` is the human's record. The dispatcher's own state for a run is
@@ -35,16 +35,21 @@ A run file's `status` is `in-progress` while the agent is running (including whi
 on a question in its pane) or `error` if a step failed. A story that is blocked on a question
 keeps `in-progress` in its run file.
 
-- **Stuck in-progress** (the agent died or its pane closed): `dispatch.py run` refuses
-  until the run file is gone. Check the pane is closed, then delete `runs/<id>.json`.
-- **Failed run** (`status` is `error`, with the message in `error`): the worktree and
-  `fix/<slug>` branch are kept. Fix the cause, then `dispatch.py run <id>` again. It re-uses
-  the worktree and branch. Any pane recorded in the run file is left open; close it by hand.
+- **Recover a stuck or failed run** (the agent died, its pane closed, or `status` is `error`):
+  1. Stop the agent named `story-<id>`: quit it in its pane (for example `/exit`).
+  2. Run `herdr agent list` and confirm `story-<id>` is gone.
+  3. Close the old pane. If there is no `runs/<id>.json`, find the pane in herdr instead.
+  4. Delete `runs/<id>.json`.
+  5. If the error message says the worktree or branch exists, run the `git worktree remove`
+     and `git branch -D` commands it gives.
+  6. Run `dispatch.py run <id>` again.
+
+  Without a run file, `dispatch.py run` refuses while the worktree or `fix/<slug>` branch
+  still exists, and it names the commands to remove them.
 - **Blocked run** (the agent asked a question): the agent stops and reports the question in
-  its pane. Answer by typing in that pane, or set the story to `blocked` by hand and re-run
-  `dispatch.py run <id>` with the answer. A re-run re-uses the worktree and branch and starts
-  a new pane. Stop the old agent first: quit its Claude session (for example `/exit`), check
-  `herdr agent list` no longer shows `story-<id>`, then close the pane. The new agent is
-  started as `herdr agent start story-<id>`, and that name stays taken while the old one lives.
+  its pane. Re-running does not pass an answer to the agent. Either type the answer in that
+  pane, or edit the story file, then re-run `dispatch.py run <id>`. Before re-running, stop
+  the old agent as in the steps above, so `story-<id>` is free. A re-run re-uses the
+  worktree and branch and starts a new pane.
 - **Abandon a story's work** (manual, nothing does this for you): `git worktree remove`
   the worktree path, `git branch -D fix/<slug>`, and delete `runs/<id>.json`.

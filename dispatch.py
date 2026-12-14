@@ -160,8 +160,13 @@ def _branch_exists(repo: Path, branch: str) -> bool:
     return proc.returncode == 0
 
 
-def _fail(repo: Path, story_id: str, state: dict, message: str) -> DispatchError:
+def _fail(repo: Path, story_id: str, state: dict, message: str,
+          agent_started: bool = False) -> DispatchError:
     """Record an error in the run file and return the error to raise. Never raises itself."""
+    if agent_started:
+        message += (f" (agent {state['agent']} may still be running; quit it in its pane, "
+                    f"then confirm with `herdr agent list` that {state['agent']} is gone "
+                    "before re-running)")
     if state.get("pane"):
         message += f" (pane {state['pane']} was left open; close it by hand)"
     state.update(status="error", error=message, updated=now_iso())
@@ -169,8 +174,32 @@ def _fail(repo: Path, story_id: str, state: dict, message: str) -> DispatchError
         write_run(repo, story_id, state)
     except Exception as exc:  # the run file is lost; tell the user where to recover by hand
         print(f"warning: could not write {run_path(repo, story_id)}: {exc}", file=sys.stderr)
-        print(f"recover by hand: run file {run_path(repo, story_id)}, "
+        pane = f"pane {state['pane']}, " if state.get("pane") else ""
+        print(f"recover by hand: {pane}run file {run_path(repo, story_id)}, "
               f"worktree {state['worktree']}, branch {state['branch']}", file=sys.stderr)
+    return DispatchError(message)
+
+
+def _leftover_error(story_id: str, worktree: Path, branch: str, repo: Path,
+                    cause: str | None = None) -> DispatchError:
+    """Name only the leftovers that still exist, and the commands that remove them."""
+    worktree_exists = worktree.exists()
+    branch_exists = _branch_exists(repo, branch)
+    found = []
+    steps = []
+    if worktree_exists:
+        found.append(f"worktree {worktree}")
+        steps.append(f"`git worktree remove {worktree}`")
+    if branch_exists:
+        found.append(f"branch {branch}")
+        steps.append(f"`git branch -D {branch}`")
+    message = f"no run file for story {story_id}, but {' and '.join(found)} already exists. "
+    if worktree_exists:  # only a worktree can have an agent working in it
+        message += ("Delete the old pane first if there is one, and stop agent "
+                    f"story-{story_id} (check with `herdr agent list`). ")
+    message += f"Then remove the leftovers by hand: {' and '.join(steps)}. Then re-run."
+    if cause:
+        message += f" git said: {cause}"
     return DispatchError(message)
 
 
@@ -197,7 +226,16 @@ def run_story(story_id: str, repo: Path = REPO) -> dict:
     reuse = (bool(run) and run.get("worktree") == str(worktree) and worktree.is_dir()
              and _branch_exists(repo, branch))
     if not reuse:
-        _exec(["git", "worktree", "add", str(worktree), "-b", branch, "main"], cwd=repo)
+        # Without a run file, leftovers from an earlier run would make `worktree add` fail.
+        if run is None and worktree.exists():
+            raise _leftover_error(story["id"], worktree, branch, repo)
+        try:
+            _exec(["git", "worktree", "add", str(worktree), "-b", branch, "main"], cwd=repo)
+        except DispatchError as exc:
+            if run is None and _branch_exists(repo, branch):
+                raise _leftover_error(story["id"], worktree, branch, repo,
+                                      cause=str(exc)) from exc
+            raise
     # From here the worktree exists, so every failure must still leave a run file behind.
     try:
         out = _exec(["herdr", "pane", "split", "--current", "--direction", "right",
@@ -214,16 +252,23 @@ def run_story(story_id: str, repo: Path = REPO) -> dict:
     state["pane"] = pane
     try:
         _exec(["herdr", "agent", "start", agent, "--kind", "claude", "--pane", pane])
+    except Exception as exc:
+        # A timed-out start may still have launched the agent, so tell the user to check.
+        raise _fail(repo, story["id"], state,
+                    f"{exc} (if herdr timed out, {agent} may have started anyway; check "
+                    "`herdr agent list` before re-running)") from exc
+    try:  # the agent is running from here on, so later failures must say so
         _exec(["herdr", "agent", "prompt", agent, build_prompt(repo, story, worktree)])
     except Exception as exc:
-        raise _fail(repo, story["id"], state, str(exc)) from exc
+        raise _fail(repo, story["id"], state, str(exc), agent_started=True) from exc
 
     state.update(status="in-progress", updated=now_iso())
     try:
         write_run(repo, story["id"], state)
     except Exception as exc:
         raise _fail(repo, story["id"], state,
-                    f"agent {agent} started, but the run file could not be written: {exc}") from exc
+                    f"agent {agent} started, but the run file could not be written: {exc}",
+                    agent_started=True) from exc
     try:  # a notification is a convenience; the run has already started
         _exec(["herdr", "notification", "show", f"Story {story['id']} started",
                "--body", f"{story['title'] or story['file']} (pane {pane})"])

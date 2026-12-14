@@ -434,3 +434,195 @@ def test_story_id_and_slug_reject_trailing_newline():
     assert dispatch.SLUG.fullmatch("word-count\n") is None
     assert dispatch.STORY_ID.fullmatch("001")
     assert dispatch.SLUG.fullmatch("word-count")
+
+
+def test_run_story_without_run_file_refuses_leftover_worktree(tmp_path, monkeypatch):
+    repo = make_repo(tmp_path)
+    write_story(repo / "stories", "012-leftover.md", "blocked")
+    worktree = tmp_path / "EnggLoop-worktrees" / "leftover"
+    worktree.mkdir(parents=True)
+    calls = []
+    monkeypatch.setattr(dispatch.shutil, "which", lambda name: "/usr/bin/herdr")
+    monkeypatch.setattr(dispatch.subprocess, "run", _herdr_fake(calls))
+
+    with pytest.raises(dispatch.DispatchError) as info:
+        dispatch.run_story("012", repo=repo)
+
+    message = str(info.value)
+    assert f"git worktree remove {worktree}" in message
+    assert "git branch -D fix/leftover" in message
+    assert "Delete the old pane first" in message
+    assert not _worktree_add_calls(calls)
+
+
+def test_run_story_without_run_file_refuses_leftover_branch(tmp_path, monkeypatch):
+    repo = make_repo(tmp_path)
+    write_story(repo / "stories", "013-branchonly.md", "todo")
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd[:3] == ["git", "worktree", "add"]:  # git refuses: the branch is taken
+            return completed(cmd, returncode=128, stderr="a branch named 'fix/branchonly' exists")
+        return _herdr_fake(calls)(cmd, **kwargs)
+
+    monkeypatch.setattr(dispatch.shutil, "which", lambda name: "/usr/bin/herdr")
+    monkeypatch.setattr(dispatch.subprocess, "run", fake_run)
+
+    with pytest.raises(dispatch.DispatchError, match="git branch -D fix/branchonly"):
+        dispatch.run_story("013", repo=repo)
+
+    assert ["git", "rev-parse", "--verify", "--quiet", "refs/heads/fix/branchonly"] in calls
+    assert not any(cmd[:3] == ["herdr", "pane", "split"] for cmd in calls)
+
+
+def test_run_story_failed_prompt_after_agent_start_says_agent_may_run(tmp_path, monkeypatch):
+    repo = make_repo(tmp_path)
+    write_story(repo / "stories", "014-prompt.md", "todo")
+    calls = []
+    monkeypatch.setattr(dispatch.shutil, "which", lambda name: "/usr/bin/herdr")
+    monkeypatch.setattr(
+        dispatch.subprocess, "run",
+        _herdr_fake(calls, pane_id="p14", fail_on=["herdr", "agent", "prompt"]),
+    )
+
+    with pytest.raises(dispatch.DispatchError) as info:
+        dispatch.run_story("014", repo=repo)
+
+    assert "story-014" in str(info.value)
+    assert "may still be running" in str(info.value)
+    saved = json.loads((repo / "runs" / "014.json").read_text(encoding="utf-8"))
+    assert saved["status"] == "error"
+    assert "story-014" in saved["error"] and "may still be running" in saved["error"]
+
+
+def test_run_story_failed_agent_start_does_not_claim_agent_running(tmp_path, monkeypatch):
+    repo = make_repo(tmp_path)
+    write_story(repo / "stories", "015-start.md", "todo")
+    calls = []
+    monkeypatch.setattr(dispatch.shutil, "which", lambda name: "/usr/bin/herdr")
+    monkeypatch.setattr(
+        dispatch.subprocess, "run",
+        _herdr_fake(calls, fail_on=["herdr", "agent", "start"]),
+    )
+
+    with pytest.raises(dispatch.DispatchError) as info:
+        dispatch.run_story("015", repo=repo)
+
+    assert "may still be running" not in str(info.value)
+
+
+def test_run_story_error_write_failure_reports_pane_and_paths(tmp_path, monkeypatch, capsys):
+    repo = make_repo(tmp_path)
+    write_story(repo / "stories", "016-panes.md", "todo")
+    calls = []
+    monkeypatch.setattr(dispatch.shutil, "which", lambda name: "/usr/bin/herdr")
+    monkeypatch.setattr(
+        dispatch.subprocess, "run",
+        _herdr_fake(calls, pane_id="p16", fail_on=["herdr", "agent", "start"]),
+    )
+
+    def failing_write(repo_arg, story_id, state):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(dispatch, "write_run", failing_write)
+
+    with pytest.raises(dispatch.DispatchError):
+        dispatch.run_story("016", repo=repo)
+
+    err = capsys.readouterr().err
+    assert "pane p16" in err
+    assert str(repo / "runs" / "016.json") in err
+    assert str(tmp_path / "EnggLoop-worktrees" / "panes") in err
+
+
+def test_leftover_branch_only_message_omits_worktree_remove(tmp_path, monkeypatch):
+    repo = make_repo(tmp_path)
+    write_story(repo / "stories", "018-branchonly.md", "todo")
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd[:3] == ["git", "worktree", "add"]:
+            return completed(cmd, returncode=128, stderr="a branch named 'fix/branchonly' exists")
+        return _herdr_fake(calls)(cmd, **kwargs)
+
+    monkeypatch.setattr(dispatch.shutil, "which", lambda name: "/usr/bin/herdr")
+    monkeypatch.setattr(dispatch.subprocess, "run", fake_run)
+
+    with pytest.raises(dispatch.DispatchError) as info:
+        dispatch.run_story("018", repo=repo)
+
+    message = str(info.value)
+    assert "git worktree remove" not in message
+    assert "git branch -D fix/branchonly" in message
+    assert "herdr agent list" not in message
+    assert "a branch named 'fix/branchonly' exists" in message
+
+
+def test_leftover_error_keeps_original_git_error_when_branch_exists_for_other_reason(
+        tmp_path, monkeypatch):
+    repo = make_repo(tmp_path)
+    write_story(repo / "stories", "019-main.md", "todo")
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd[:3] == ["git", "worktree", "add"]:
+            return completed(cmd, returncode=128, stderr="fatal: invalid reference: main")
+        return _herdr_fake(calls)(cmd, **kwargs)
+
+    monkeypatch.setattr(dispatch.shutil, "which", lambda name: "/usr/bin/herdr")
+    monkeypatch.setattr(dispatch.subprocess, "run", fake_run)
+
+    with pytest.raises(dispatch.DispatchError) as info:
+        dispatch.run_story("019", repo=repo)
+
+    assert "fatal: invalid reference: main" in str(info.value)
+    assert isinstance(info.value.__cause__, dispatch.DispatchError)
+    assert not any(cmd[:3] == ["herdr", "pane", "split"] for cmd in calls)
+
+
+def test_run_story_failed_run_file_write_after_prompt_says_agent_may_run(
+        tmp_path, monkeypatch):
+    repo = make_repo(tmp_path)
+    write_story(repo / "stories", "020-writefail.md", "todo")
+    calls = []
+    monkeypatch.setattr(dispatch.shutil, "which", lambda name: "/usr/bin/herdr")
+    monkeypatch.setattr(dispatch.subprocess, "run", _herdr_fake(calls, pane_id="p20"))
+    real_write = dispatch.write_run
+
+    def fail_in_progress_write(repo_arg, story_id, state):
+        if state["status"] == "in-progress":
+            raise OSError("read-only file system")
+        real_write(repo_arg, story_id, state)
+
+    monkeypatch.setattr(dispatch, "write_run", fail_in_progress_write)
+
+    with pytest.raises(dispatch.DispatchError) as info:
+        dispatch.run_story("020", repo=repo)
+
+    message = str(info.value)
+    assert "run file could not be written" in message
+    assert "story-020 may still be running" in message
+    assert any(cmd[:3] == ["herdr", "agent", "prompt"] for cmd in calls)
+    saved = json.loads((repo / "runs" / "020.json").read_text(encoding="utf-8"))
+    assert "story-020 may still be running" in saved["error"]
+
+
+def test_run_story_failed_agent_start_mentions_possible_timeout_start(tmp_path, monkeypatch):
+    repo = make_repo(tmp_path)
+    write_story(repo / "stories", "021-timeout.md", "todo")
+    calls = []
+    monkeypatch.setattr(dispatch.shutil, "which", lambda name: "/usr/bin/herdr")
+    monkeypatch.setattr(
+        dispatch.subprocess, "run",
+        _herdr_fake(calls, fail_on=["herdr", "agent", "start"]),
+    )
+
+    with pytest.raises(dispatch.DispatchError) as info:
+        dispatch.run_story("021", repo=repo)
+
+    assert "herdr agent list" in str(info.value)
+    assert "may have started anyway" in str(info.value)
+    assert "may still be running" not in str(info.value)

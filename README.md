@@ -99,6 +99,20 @@ Herdr pane. It refuses `done` stories and stories already in progress. An agent 
 human decision stops and reports the question in its pane. Run state lives in `runs/`
 (gitignored). `status` works without Herdr.
 
+Recovering a failed or stuck run:
+
+1. Quit the agent named `story-<id>` in its pane (for example `/exit`).
+2. Run `herdr agent list` and confirm `story-<id>` is gone.
+3. Close the old pane and delete `runs/<id>.json`. If there is no run file, find the pane in
+   herdr instead.
+4. If the error message asks for it, remove the worktree and branch it names
+   (`git worktree remove <path>`, `git branch -D fix/<slug>`).
+5. Run `python dispatch.py run <id>` again.
+
+A blocked story is re-run the same way, after stopping its agent. Re-running does not pass
+an answer to the agent: type the answer in the pane, or edit the story file first. See
+`stories/README.md`.
+
 ## Experiments to try
 
 1. Run `claude --agent lead` as is and read every agent's output.
